@@ -1,0 +1,49 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-warehouse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-warehouse_local}
+      POSTGRES_DB: ${POSTGRES_DB:-warehouse}
+    ports:
+      - "5433:5432"
+    volumes:
+      - warehouse_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-warehouse} -d ${POSTGRES_DB:-warehouse}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-3005}:3005"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-warehouse}:${POSTGRES_PASSWORD:-warehouse_local}@db:5432/${POSTGRES_DB:-warehouse}
+      PORTAL_URL: ${PORTAL_URL:-http://host.docker.internal:3000}
+      PORTAL_IMPORT_API_KEY: ${PORTAL_IMPORT_API_KEY:-}
+      LOG_DIR: /app/logs
+      BACKUP_DIR: /app/backups
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
+      ETL_SCHEDULE_MINUTES: ${ETL_SCHEDULE_MINUTES:-60}
+      SYNC_SCHEDULE_MINUTES: ${SYNC_SCHEDULE_MINUTES:-60}
+      APP_VERSION: ${APP_VERSION:-1.0.0}
+    volumes:
+      - ./logs:/app/logs
+      - ./backups:/app/backups
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3005/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  warehouse_data:
