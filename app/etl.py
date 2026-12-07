@@ -12,16 +12,19 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from app.attribution import refresh_materialized_views
+from app.attribution import recalculate_attribution, refresh_materialized_views
 from app.logging_config import get_logger
 from app.models import (
     AdvertisingAccount,
     AdvertisingPlatform,
     Campaign,
     ClientWorkspace,
+    CrmContact,
+    CrmDeal,
     DailyCampaignPerformance,
     DataValidationError,
     EtlExecutionHistory,
+    LeadSource,
 )
 
 
@@ -300,3 +303,135 @@ def ingest_synthetic_incremental(db: Session) -> dict[str, Any]:
         },
     ]
     return process_records(db, records, source_type="synthetic", pipeline_name="synthetic_incremental_adapter")
+
+
+class CrmContactInput(BaseModel):
+    workspace_slug: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9-]+$")
+    external_contact_id: str = Field(min_length=1, max_length=128)
+    lead_source_code: str = Field(default="paid_search", max_length=64)
+    attribution_campaign_name: str | None = Field(default=None, max_length=160)
+    lifecycle_stage: str = Field(default="lead", max_length=32)
+    created_date: date
+
+
+class CrmDealInput(BaseModel):
+    workspace_slug: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9-]+$")
+    external_deal_id: str = Field(min_length=1, max_length=128)
+    external_contact_id: str = Field(min_length=1, max_length=128)
+    stage: str = Field(min_length=1, max_length=32)
+    amount: Decimal = Field(ge=0)
+    closed_date: date | None = None
+
+
+def ingest_crm(db: Session, contacts: list[dict[str, Any]], deals: list[dict[str, Any]]) -> dict[str, Any]:
+    """Idempotently ingest normalized CRM contacts and deals, enforcing tenant isolation."""
+    execution_id = f"crm-{uuid.uuid4().hex[:12]}"
+    start = time.monotonic()
+    history = EtlExecutionHistory(
+        execution_id=execution_id,
+        pipeline_name="crm_ingestion",
+        source_type="crm_api",
+        status="running",
+        records_read=len(contacts) + len(deals),
+    )
+    db.add(history)
+    db.commit()
+
+    workspaces = {w.slug: w for w in db.scalars(select(ClientWorkspace)).all()}
+    lead_sources = {ls.code: ls for ls in db.scalars(select(LeadSource)).all()}
+    upserted = 0
+    invalid = 0
+
+    for idx, raw in enumerate(contacts, start=1):
+        try:
+            row = CrmContactInput.model_validate(raw)
+        except ValidationError as exc:
+            invalid += 1
+            db.add(DataValidationError(execution_id=execution_id, source_type="crm_api", row_number=idx, error_reason=str(exc.errors()[0].get("msg", "Invalid contact"))[:255], raw_payload={k: str(v) for k, v in raw.items()}))
+            continue
+
+        ws = workspaces.get(row.workspace_slug)
+        if not ws:
+            invalid += 1
+            db.add(DataValidationError(execution_id=execution_id, source_type="crm_api", row_number=idx, error_reason=f"Unknown workspace_slug: {row.workspace_slug}", raw_payload={k: str(v) for k, v in raw.items()}))
+            continue
+
+        ls = lead_sources.get(row.lead_source_code)
+        if not ls:
+            ls = LeadSource(code=row.lead_source_code[:64], name=row.lead_source_code.replace("_", " ").title())
+            db.add(ls)
+            db.flush()
+            lead_sources[ls.code] = ls
+
+        camp_id = None
+        if row.attribution_campaign_name:
+            camp = db.scalar(select(Campaign).where(Campaign.workspace_id == ws.id, Campaign.name == row.attribution_campaign_name))
+            if camp:
+                camp_id = camp.id
+
+        stmt = insert(CrmContact).values(
+            workspace_id=ws.id,
+            external_contact_id=row.external_contact_id,
+            lead_source_id=ls.id,
+            first_touch_campaign_id=camp_id,
+            last_touch_campaign_id=camp_id,
+            lifecycle_stage=row.lifecycle_stage,
+            created_date=row.created_date,
+            is_synthetic=True,
+        )
+        stmt = stmt.on_conflict_do_update(
+            constraint="uq_crm_contact_ext",
+            set_={"lifecycle_stage": stmt.excluded.lifecycle_stage, "lead_source_id": stmt.excluded.lead_source_id},
+        )
+        db.execute(stmt)
+        upserted += 1
+
+    db.flush()
+    for idx, raw in enumerate(deals, start=1):
+        try:
+            row = CrmDealInput.model_validate(raw)
+        except ValidationError as exc:
+            invalid += 1
+            db.add(DataValidationError(execution_id=execution_id, source_type="crm_api", row_number=idx, error_reason=str(exc.errors()[0].get("msg", "Invalid deal"))[:255], raw_payload={k: str(v) for k, v in raw.items()}))
+            continue
+
+        ws = workspaces.get(row.workspace_slug)
+        if not ws:
+            invalid += 1
+            continue
+        contact = db.scalar(select(CrmContact).where(CrmContact.workspace_id == ws.id, CrmContact.external_contact_id == row.external_contact_id))
+        if not contact:
+            invalid += 1
+            db.add(DataValidationError(execution_id=execution_id, source_type="crm_api", row_number=idx, error_reason=f"Contact not found in workspace: {row.external_contact_id}", raw_payload={k: str(v) for k, v in raw.items()}))
+            continue
+
+        stmt = insert(CrmDeal).values(
+            workspace_id=ws.id,
+            contact_id=contact.id,
+            external_deal_id=row.external_deal_id,
+            stage=row.stage,
+            amount=row.amount,
+            closed_date=row.closed_date,
+            is_synthetic=True,
+        )
+        stmt = stmt.on_conflict_do_update(
+            constraint="uq_crm_deal_ext",
+            set_={"stage": stmt.excluded.stage, "amount": stmt.excluded.amount, "closed_date": stmt.excluded.closed_date},
+        )
+        db.execute(stmt)
+        upserted += 1
+
+    history.records_inserted = upserted
+    history.records_invalid = invalid
+    history.status = "partial" if invalid > 0 and upserted > 0 else ("failed" if invalid > 0 and upserted == 0 else "success")
+    history.finished_at = datetime.now(timezone.utc)
+    db.commit()
+
+    if upserted > 0:
+        recalculate_attribution(db)
+        refresh_materialized_views(db)
+
+    duration_ms = round((time.monotonic() - start) * 1000, 2)
+    res = {"execution_id": execution_id, "status": history.status, "records_upserted": upserted, "records_invalid": invalid, "duration_ms": duration_ms}
+    get_logger().info("CRM ingestion completed", extra={"event": "crm_ingest", "execution_id": execution_id, "duration_ms": duration_ms, "details": res})
+    return res

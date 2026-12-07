@@ -1,5 +1,10 @@
 # CHANGELOG.md
 
+## [1.1.0-rc1] - 2026-12-07 (CRM Ingestion Extension)
+### Added
+- Added `POST /api/etl/crm` endpoint and `ingest_crm` pipeline for idempotent, tenant-isolated ingestion of normalized CRM contacts, deals, deal stages, lead sources, and attribution tags, triggering automatic attribution recalculation and materialized view refresh.
+- Added `test_crm_ingestion_and_tenant_isolation` regression test.
+
 ## [1.0.1] - 2026-12-07 (Stabilization & Release Readiness)
 ### Fixed
 - Added `HTTP 429` + `Retry-After` handling and bounded exponential backoff to `app/portal_sync.py`.

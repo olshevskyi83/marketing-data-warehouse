@@ -4,7 +4,7 @@ from sqlalchemy import func, select, text
 
 from app.attribution import recalculate_attribution, refresh_materialized_views
 from app.config import get_settings
-from app.etl import ingest_csv, ingest_json, ingest_synthetic_incremental
+from app.etl import ingest_crm, ingest_csv, ingest_json, ingest_synthetic_incremental
 from app.main import _job_lock, _scheduled_etl
 from app.models import ClientWorkspace, DailyCampaignPerformance, DataValidationError
 from app.portal_sync import sync_to_portal
@@ -151,3 +151,19 @@ def test_scheduler_lock_skips_overlapping_run():
         _scheduled_etl()
     finally:
         _job_lock.release()
+
+
+def test_crm_ingestion_and_tenant_isolation(db_session):
+    res = ingest_crm(
+        db_session,
+        contacts=[
+            {"workspace_slug": "northstar", "external_contact_id": "qa-crm-c1", "lead_source_code": "paid_search", "attribution_campaign_name": "Brand Search · Google Ads", "lifecycle_stage": "customer", "created_date": "2026-12-07"},
+        ],
+        deals=[
+            {"workspace_slug": "northstar", "external_deal_id": "qa-crm-d1", "external_contact_id": "qa-crm-c1", "stage": "closed_won", "amount": 2500.00, "closed_date": "2026-12-07"},
+            {"workspace_slug": "aperture", "external_deal_id": "qa-crm-d-cross", "external_contact_id": "qa-crm-c1", "stage": "closed_won", "amount": 999.00, "closed_date": "2026-12-07"},
+        ],
+    )
+    assert res["status"] == "partial"
+    assert res["records_upserted"] == 2  # contact + northstar deal
+    assert res["records_invalid"] == 1   # cross-tenant contact reference rejected

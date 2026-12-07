@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.attribution import recalculate_attribution, refresh_materialized_views
 from app.config import get_settings
 from app.db import SessionLocal, check_db_health, get_db
-from app.etl import ingest_csv, ingest_json, ingest_synthetic_incremental
+from app.etl import ingest_crm, ingest_csv, ingest_json, ingest_synthetic_incremental
 from app.logging_config import get_logger, setup_logging
 from app.models import (
     Campaign,
@@ -192,6 +192,11 @@ async def run_csv_etl(
 @app.post("/api/etl/json")
 def run_json_etl(payload: list[dict[str, Any]], _: str = Depends(require_admin), db: Session = Depends(get_db)):
     return ingest_json(db, payload)
+
+
+@app.post("/api/etl/crm")
+def run_crm_etl(payload: dict[str, Any], _: str = Depends(require_admin), db: Session = Depends(get_db)):
+    return ingest_crm(db, payload.get("contacts", []), payload.get("deals", []))
 
 
 @app.post("/api/etl/json-form")
