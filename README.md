@@ -54,5 +54,5 @@ docker compose exec -T app python scripts/verify_deployment.py http://localhost:
 ## Known Limitations
 
 - Uses synthetic data only; live Google Ads, Meta Ads, LinkedIn Ads, and CRM connectors are not implemented.
-- Admin UI has no authentication layer in this local MVP; place behind a reverse proxy with auth before exposing externally.
+- Admin UI uses HTTP Basic Auth (`ADMIN_USERNAME` / `ADMIN_PASSWORD`) with per-IP rate limiting; place behind HTTPS (e.g., reverse proxy) before exposing externally.
 - No open-source license selected; all rights reserved by the owner.

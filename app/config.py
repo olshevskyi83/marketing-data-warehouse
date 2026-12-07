@@ -1,3 +1,4 @@
+import os
 import subprocess
 from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -9,10 +10,13 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://warehouse:warehouse_local@localhost:5433/warehouse"
     portal_url: str = "http://localhost:3000"
     portal_import_api_key: str = ""
+    admin_username: str = ""
+    admin_password: str = ""
     app_port: int = 3005
     log_dir: str = "./logs"
     backup_dir: str = "./backups"
     backup_retention_days: int = 7
+    enable_daily_backup: bool = False
     etl_schedule_minutes: int = 60
     sync_schedule_minutes: int = 60
     backup_cron_hour: int = 2
@@ -20,6 +24,9 @@ class Settings(BaseSettings):
 
     @property
     def git_commit(self) -> str:
+        env_commit = os.getenv("GIT_COMMIT", "").strip()
+        if env_commit and env_commit != "unknown":
+            return env_commit
         try:
             return subprocess.check_output(
                 ["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL, text=True

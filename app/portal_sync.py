@@ -86,18 +86,23 @@ def sync_to_portal(
                 "conversions": int(r["conversions"]),
             }
             ok = False
-            for attempt in range(3):
+            for attempt in range(5):
                 try:
                     resp = client.post(endpoint, json=payload, headers=headers)
                     if resp.status_code == 200:
                         ok = True
                         break
                     last_error = f"HTTP {resp.status_code}"
+                    if resp.status_code == 429:
+                        retry_after = resp.headers.get("retry-after")
+                        delay = min(max(float(retry_after), 1.0), 65.0) if retry_after and retry_after.replace(".", "", 1).isdigit() else min(2.0 * (2**attempt), 30.0)
+                        time.sleep(delay)
+                        continue
                     if resp.status_code < 500:
                         break
                 except httpx.HTTPError as exc:
                     last_error = str(exc)
-                time.sleep(0.2 * (2**attempt))
+                time.sleep(min(0.5 * (2**attempt), 15.0))
 
             if ok:
                 synced += 1

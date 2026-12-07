@@ -1,6 +1,8 @@
 import json
+import subprocess
 import uuid
 from contextlib import asynccontextmanager
+from threading import Lock
 from typing import Any
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -26,18 +28,44 @@ from app.models import (
     EtlExecutionHistory,
 )
 from app.portal_sync import sync_to_portal
+from app.security import require_admin
 
 scheduler = BackgroundScheduler(timezone="UTC")
+_job_lock = Lock()
 
 
 def _scheduled_etl() -> None:
-    with SessionLocal() as db:
-        ingest_synthetic_incremental(db)
+    if not _job_lock.acquire(blocking=False):
+        get_logger().warning("Skipping overlapping scheduled ETL job", extra={"event": "scheduler_skip", "details": {"job": "scheduled_etl"}})
+        return
+    try:
+        with SessionLocal() as db:
+            ingest_synthetic_incremental(db)
+    finally:
+        _job_lock.release()
 
 
 def _scheduled_portal_sync() -> None:
-    with SessionLocal() as db:
-        sync_to_portal(db, days_back=7)
+    if not _job_lock.acquire(blocking=False):
+        get_logger().warning("Skipping overlapping scheduled portal sync", extra={"event": "scheduler_skip", "details": {"job": "scheduled_portal_sync"}})
+        return
+    try:
+        with SessionLocal() as db:
+            sync_to_portal(db, days_back=7)
+    finally:
+        _job_lock.release()
+
+
+def _scheduled_backup() -> None:
+    if not _job_lock.acquire(blocking=False):
+        return
+    try:
+        res = subprocess.run(["bash", "scripts/backup.sh"], capture_output=True, text=True, check=True)
+        get_logger().info("Scheduled daily backup completed", extra={"event": "scheduled_backup", "details": {"output": res.stdout.strip()}})
+    except Exception as exc:
+        get_logger().error("Scheduled daily backup failed", extra={"event": "scheduled_backup_error", "details": {"error": str(exc)}})
+    finally:
+        _job_lock.release()
 
 
 @asynccontextmanager
@@ -52,6 +80,8 @@ async def lifespan(app: FastAPI):
     if not scheduler.running:
         scheduler.add_job(_scheduled_etl, "interval", minutes=settings.etl_schedule_minutes, id="scheduled_etl", replace_existing=True)
         scheduler.add_job(_scheduled_portal_sync, "interval", minutes=settings.sync_schedule_minutes, id="scheduled_portal_sync", replace_existing=True)
+        if settings.enable_daily_backup:
+            scheduler.add_job(_scheduled_backup, "cron", hour=settings.backup_cron_hour, minute=0, id="scheduled_backup", replace_existing=True)
         scheduler.start()
     yield
     if scheduler.running:
@@ -88,7 +118,7 @@ def health():
 
 
 @app.get("/", response_class=HTMLResponse)
-def admin_dashboard(request: Request, db: Session = Depends(get_db)):
+def admin_dashboard(request: Request, _: str = Depends(require_admin), db: Session = Depends(get_db)):
     settings = get_settings()
     db_ok = check_db_health()
 
@@ -132,7 +162,7 @@ def admin_dashboard(request: Request, db: Session = Depends(get_db)):
 
 
 @app.post("/api/etl/synthetic")
-def run_synthetic_etl(redirect: bool = False, db: Session = Depends(get_db)):
+def run_synthetic_etl(redirect: bool = False, _: str = Depends(require_admin), db: Session = Depends(get_db)):
     res = ingest_synthetic_incremental(db)
     if redirect:
         return RedirectResponse(url="/", status_code=303)
@@ -144,6 +174,7 @@ async def run_csv_etl(
     file: UploadFile | None = File(default=None),
     csv_text: str | None = Form(default=None),
     redirect: bool = Form(default=False),
+    _: str = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     content = csv_text
@@ -159,12 +190,12 @@ async def run_csv_etl(
 
 
 @app.post("/api/etl/json")
-def run_json_etl(payload: list[dict[str, Any]], db: Session = Depends(get_db)):
+def run_json_etl(payload: list[dict[str, Any]], _: str = Depends(require_admin), db: Session = Depends(get_db)):
     return ingest_json(db, payload)
 
 
 @app.post("/api/etl/json-form")
-def run_json_form(json_text: str = Form(...), db: Session = Depends(get_db)):
+def run_json_form(json_text: str = Form(...), _: str = Depends(require_admin), db: Session = Depends(get_db)):
     try:
         payload = json.loads(json_text)
         if not isinstance(payload, list):
@@ -176,7 +207,7 @@ def run_json_form(json_text: str = Form(...), db: Session = Depends(get_db)):
 
 
 @app.post("/api/attribution/refresh")
-def run_attribution_refresh(redirect: bool = False, db: Session = Depends(get_db)):
+def run_attribution_refresh(redirect: bool = False, _: str = Depends(require_admin), db: Session = Depends(get_db)):
     attr_res = recalculate_attribution(db)
     mv_res = refresh_materialized_views(db)
     if redirect:
@@ -185,7 +216,7 @@ def run_attribution_refresh(redirect: bool = False, db: Session = Depends(get_db
 
 
 @app.post("/api/portal/sync")
-def run_portal_sync(days_back: int = 30, redirect: bool = False, db: Session = Depends(get_db)):
+def run_portal_sync(days_back: int = 30, redirect: bool = False, _: str = Depends(require_admin), db: Session = Depends(get_db)):
     res = sync_to_portal(db, days_back=days_back)
     if redirect:
         return RedirectResponse(url="/", status_code=303)
@@ -193,7 +224,7 @@ def run_portal_sync(days_back: int = 30, redirect: bool = False, db: Session = D
 
 
 @app.get("/api/attribution/summary")
-def attribution_summary(workspace_slug: str | None = None, db: Session = Depends(get_db)):
+def attribution_summary(workspace_slug: str | None = None, _: str = Depends(require_admin), db: Session = Depends(get_db)):
     sql_clients = "SELECT * FROM mv_client_performance"
     sql_rev = "SELECT * FROM mv_revenue_attribution"
     params: dict[str, Any] = {}
@@ -207,7 +238,7 @@ def attribution_summary(workspace_slug: str | None = None, db: Session = Depends
 
 
 @app.get("/api/etl/history")
-def etl_history(limit: int = 20, db: Session = Depends(get_db)):
+def etl_history(limit: int = 20, _: str = Depends(require_admin), db: Session = Depends(get_db)):
     execs = db.scalars(select(EtlExecutionHistory).order_by(desc(EtlExecutionHistory.started_at)).limit(limit)).all()
     errors = db.scalars(select(DataValidationError).order_by(desc(DataValidationError.created_at)).limit(limit)).all()
     return {

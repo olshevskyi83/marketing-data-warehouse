@@ -1,11 +1,15 @@
 import json
+import os
 import sys
 import httpx
 
 BASE_URL = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:3005"
+ADMIN_USER = os.getenv("ADMIN_USERNAME", "")
+ADMIN_PASS = os.getenv("ADMIN_PASSWORD", "")
+AUTH = (ADMIN_USER, ADMIN_PASS) if ADMIN_USER and ADMIN_PASS else None
 
 report = {"base_url": BASE_URL, "checks": {}}
-with httpx.Client(timeout=10.0) as client:
+with httpx.Client(timeout=10.0, auth=AUTH) as client:
     h = client.get(f"{BASE_URL}/health")
     report["checks"]["health"] = {"status_code": h.status_code, "body": h.json()}
 
